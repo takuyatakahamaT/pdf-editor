@@ -450,11 +450,19 @@ enum PDFExportEngine {
         sourceURL: URL,
         edits: [ReplacementEdit],
         markups: [PDFMarkupEdit] = [],
+        imageGlyphEdits: [PDFImageGlyphEdit] = [],
         to outputURL: URL,
         linkRemapHelperURL: URL? = nil
     ) throws {
         guard sourceURL.standardizedFileURL != outputURL.standardizedFileURL else {
             throw PDFExportError.sourceOverwriteDenied
+        }
+        if !imageGlyphEdits.isEmpty {
+            guard edits.isEmpty, markups.isEmpty else {
+                throw PDFImageGlyphEditError.incompatibleEdits
+            }
+            try PDFImageGlyphWriter.write(sourceURL: sourceURL, edits: imageGlyphEdits, to: outputURL)
+            return
         }
         let finalStageURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("pdf-editor-final-stage-\(UUID().uuidString).pdf")

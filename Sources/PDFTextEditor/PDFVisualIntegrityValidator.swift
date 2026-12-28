@@ -5,6 +5,46 @@ import PDFKit
 /// 構造検証では検出できない、対象外の罫線・背景・文字の変化を保存確定前に検出。
 /// 同じCoreGraphicsレンダラーで比較し、表示倍率/ビューのキャッシュに依存させない。
 enum PDFVisualIntegrityValidator {
+    static func verifyImageGlyphs(
+        sourceURL: URL, outputURL: URL, edits: [PDFImageGlyphEdit]
+    ) throws {
+        guard let source = CGPDFDocument(sourceURL as CFURL),
+              let output = CGPDFDocument(outputURL as CFURL),
+              source.numberOfPages == output.numberOfPages,
+              let sourceDocument = PDFDocument(url: sourceURL),
+              let outputDocument = PDFDocument(url: outputURL),
+              sourceDocument.pageCount == outputDocument.pageCount else {
+            throw PDFImageGlyphEditError.cannotSave
+        }
+        for index in 0..<sourceDocument.pageCount {
+            guard let beforePage = sourceDocument.page(at: index),
+                  let afterPage = outputDocument.page(at: index),
+                  beforePage.bounds(for: .mediaBox) == afterPage.bounds(for: .mediaBox),
+                  beforePage.bounds(for: .cropBox) == afterPage.bounds(for: .cropBox),
+                  beforePage.rotation == afterPage.rotation,
+                  beforePage.annotations.count == afterPage.annotations.count,
+                  let before = source.page(at: index + 1),
+                  let after = output.page(at: index + 1) else {
+                throw PDFImageGlyphEditError.cannotSave
+            }
+            let allowed = edits.filter { $0.pageIndex == index }.flatMap(\.allowedBounds)
+            try compare(before, after, allowing: allowed, requestedScale: 300.0 / 72.0,
+                        strictOutsideDifference: true)
+        }
+        for edit in edits {
+            guard let page = outputDocument.page(at: edit.pageIndex) else {
+                throw PDFImageGlyphEditError.cannotSave
+            }
+            let text = page.string ?? ""
+            // The same old date may legitimately remain at another explicitly unselected
+            // rectangle. Verify the new searchable value here; target-local replacement is
+            // guaranteed by the character-bound OCR rewrite in PDFImageGlyphWriter.
+            guard text.contains(edit.replacementText) else {
+                throw PDFImageGlyphEditError.cannotSave
+            }
+        }
+    }
+
     static func verify(
         sourceURL: URL, outputURL: URL, edits: [ReplacementEdit], markups: [PDFMarkupEdit] = []
     ) throws {
@@ -34,15 +74,27 @@ enum PDFVisualIntegrityValidator {
         }
     }
 
-    private static func compare(_ before: CGPDFPage, _ after: CGPDFPage, allowing regions: [CGRect]) throws {
+    private static func compare(
+        _ before: CGPDFPage,
+        _ after: CGPDFPage,
+        allowing regions: [CGRect],
+        requestedScale: CGFloat? = nil,
+        strictOutsideDifference: Bool = false
+    ) throws {
         let bounds = before.getBoxRect(.mediaBox)
         guard bounds == after.getBoxRect(.mediaBox), bounds.width > 0, bounds.height > 0 else {
             throw PDFInternalTextEditError.failed("保存後のページ寸法が変わりました。")
         }
         // 各ページ最大約16MB、長辺2048px。巨大図面でもメモリを有限に保つ。
-        let scale = min(2, 2048 / max(bounds.width, bounds.height))
+        let scale = requestedScale ?? min(2, 2048 / max(bounds.width, bounds.height))
         let width = max(1, Int(ceil(bounds.width * scale)))
         let height = max(1, Int(ceil(bounds.height * scale)))
+        let maximumPixels = 12_000_000
+        guard width <= maximumPixels / max(1, height) else {
+            // A strict 300-dpi comparison must not silently downsample, but very large
+            // drawings must also not allocate an unbounded pair of RGBA bitmaps.
+            throw PDFInternalTextEditError.failed("ページが大きすぎるため安全に画素検証できません。")
+        }
         let stride = width * 4
         func raster(_ page: CGPDFPage) throws -> Data {
             var bytes = Data(count: stride * height)
@@ -71,18 +123,30 @@ enum PDFVisualIntegrityValidator {
                         // bitmapの先頭行は上端、PDFの原点は下端。
                         let point = CGPoint(x: bounds.minX + (CGFloat(x) + 0.5) / scale,
                                             y: bounds.minY + (CGFloat(height - y) - 0.5) / scale)
-                        if regions.contains(where: { $0.contains(point) }) { continue }
+                        // A fractional PDF edge can affect a pixel whose centre is
+                        // just outside the rectangle. Allow only pixels intersecting
+                        // the actual edit, including this half-pixel raster fringe.
+                        let fringe = strictOutsideDifference ? 0.5 / scale : 0
+                        if regions.contains(where: {
+                            $0.insetBy(dx: -fringe, dy: -fringe).contains(point)
+                        }) { continue }
                         compared += 1
                         let offset = y * stride + x * 4
-                        if (0..<3).contains(where: { abs(Int(lhs[offset + $0]) - Int(rhs[offset + $0])) > 12 }) {
+                        let differs = (0..<3).contains { channel in
+                            let delta = abs(Int(lhs[offset + channel]) - Int(rhs[offset + channel]))
+                            return strictOutsideDifference ? delta != 0 : delta > 12
+                        }
+                        if differs {
                             changed += 1
                         }
                     }
                 }
             }
         }
-        // 再エンコードに伴うアンチエイリアスの微差だけ許容する。
-        guard changed <= max(3, Int(Double(compared) * 0.0001)) else {
+        // 画像字形writerは元streamを再エンコードしないので範囲外差分を許容しない。
+        // 通常編集は従来どおり、再エンコードに伴うごく小さい差だけ許容する。
+        let limit = strictOutsideDifference ? 0 : max(3, Int(Double(compared) * 0.0001))
+        guard changed <= limit else {
             throw PDFInternalTextEditError.failed("変更箇所以外の見た目を保てなかったため保存を中止しました。")
         }
     }
