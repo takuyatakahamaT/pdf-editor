@@ -822,6 +822,54 @@ struct PageTextIndexGeometryTests {
         #expect(target.originalText == "12,345")
     }
 
+    @Test("日付のスラッシュとハイフンは数字クラスタへ橋渡しする")
+    func dateSeparatorsBridgeDigitCluster() throws {
+        for text in ["2026/10/23", "2026-10-23"] {
+            let baseline: CGFloat = 60
+            var x: CGFloat = 40
+            let glyphs = text.map { character -> ScannedGlyph in
+                defer { x += 7 }
+                return ScannedGlyph(
+                    text: String(character),
+                    advanceBox: CGRect(x: x, y: baseline - 2, width: 7, height: 12),
+                    baseline: baseline, fontKey: "F1", fontSize: 12, advance: 7, fillColor: .black
+                )
+            }
+            let run = ScannedRun(glyphs: glyphs, text: text,
+                                 box: glyphs.map(\.advanceBox).reduce(.null) { $0.union($1) },
+                                 baseline: baseline, fontKey: "F1", fontSize: 12)
+            let index = PageTextIndex(runs: [run])
+            let separator = try #require(glyphs.first { $0.text == String(text.first { $0 == "/" || $0 == "-" }!) })
+            let target = try #require(index.cluster(
+                at: CGPoint(x: separator.advanceBox.midX, y: separator.advanceBox.midY), pageIndex: 0
+            ))
+            #expect(target.originalText == text)
+        }
+    }
+
+    @Test("単一ハイフンの注文番号は日付クラスタとして結合しない")
+    func orderNumberHyphenDoesNotBridge() throws {
+        let text = "1234-01"
+        let baseline: CGFloat = 60
+        var x: CGFloat = 40
+        let glyphs = text.map { character -> ScannedGlyph in
+            defer { x += 7 }
+            return ScannedGlyph(
+                text: String(character), advanceBox: CGRect(x: x, y: 58, width: 7, height: 12),
+                baseline: baseline, fontKey: "F1", fontSize: 12, advance: 7, fillColor: .black
+            )
+        }
+        let run = ScannedRun(glyphs: glyphs, text: text,
+                             box: glyphs.map(\.advanceBox).reduce(.null) { $0.union($1) },
+                             baseline: baseline, fontKey: "F1", fontSize: 12)
+        let index = PageTextIndex(runs: [run])
+        let firstDigit = try #require(glyphs.first)
+        let target = try #require(index.cluster(
+            at: CGPoint(x: firstDigit.advanceBox.midX, y: firstDigit.advanceBox.midY), pageIndex: 0
+        ))
+        #expect(target.originalText == "1234")
+    }
+
     @Test("maxWidth does not bleed into the next column's run on the same line")
     func maxWidthDoesNotBleedIntoNextColumn() throws {
         let baseline: CGFloat = 60

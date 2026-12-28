@@ -380,6 +380,7 @@ struct PDFCompressionSheet: View {
                     sourceURL: sourceURL,
                     edits: model.activeReplacements,
                     markups: model.activeMarkupEdits,
+                    imageGlyphEdits: model.activeImageGlyphEdits,
                     to: outputURL
                 )
             } catch {

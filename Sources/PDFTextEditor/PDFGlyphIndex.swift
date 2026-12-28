@@ -591,13 +591,32 @@ struct PageTextIndex {
         return 0
     }
 
-    /// ',' '.' の両側が数字かどうかを見て、桁区切りとして数字クラスタへ橋渡しできるか判定する。
+    /// 数字の両側にある区切りを、数字クラスタへ橋渡しできるか判定する。
+    /// ',' '.' は従来どおり1文字だけでも許す。'/' '-' は注文番号との誤結合を
+    /// 避けるため、周囲全体が日付形（数字3群、区切り2個）の場合だけ許す。
     private func isDigitBridgingSeparator(_ glyphs: [ScannedGlyph], at i: Int) -> Bool {
         guard glyphs.indices.contains(i), let character = glyphs[i].text.first,
-              character == "," || character == "." else { return false }
+              [",", ".", "/", "-"].contains(character) else { return false }
         guard glyphs.indices.contains(i - 1), glyphs.indices.contains(i + 1),
               let prev = glyphs[i - 1].text.first, let next = glyphs[i + 1].text.first else { return false }
-        return CharacterClass.classify(prev) == .digit && CharacterClass.classify(next) == .digit
+        guard CharacterClass.classify(prev) == .digit,
+              CharacterClass.classify(next) == .digit else { return false }
+        if character == "," || character == "." { return true }
+
+        var lower = i
+        while lower > 0,
+              let value = glyphs[lower - 1].text.first,
+              value.isNumber || value == character { lower -= 1 }
+        var upper = i
+        while upper + 1 < glyphs.count,
+              let value = glyphs[upper + 1].text.first,
+              value.isNumber || value == character { upper += 1 }
+        let candidate = glyphs[lower...upper].map(\.text).joined()
+        let escaped = character == "-" ? "-" : "\\/"
+        return candidate.range(
+            of: "^[0-9]{1,4}\(escaped)[0-9]{1,2}\(escaped)[0-9]{1,2}$",
+            options: .regularExpression
+        ) != nil
     }
 
     private func characterClassRange(in run: ScannedRun, around index: Int) -> Range<Int> {
@@ -606,15 +625,13 @@ struct PageTextIndex {
             return index..<(index + 1)
         }
         var targetClass = CharacterClass.classify(anchorChar)
-        // アンカー自体が桁区切りの ',' '.' で、両側が数字なら数字クラスタとして扱う
-        // （例: "10,079" の ',' をクリックしても "10,079" 全体が選ばれる）。
+        // アンカー自体が有効な桁/日付区切りなら数字クラスタとして扱う。
         if targetClass != .digit, isDigitBridgingSeparator(glyphs, at: index) {
             targetClass = .digit
         }
 
-        // 数字クラスタは桁区切りの ',' '.' をまたいでよい（例: "10,079" を 1 つの
-        // クラスタとして扱う）。ただし橋渡しする記号の両側が数字であることを要求し、
-        // 注文番号 "############-01" の '-' のような単なる区切りとは区別する。
+        // 数字クラスタは桁区切りと日付区切りをまたいでよい。ただし橋渡しする記号の
+        // 文脈を要求し、注文番号の '-' のような単なる区切りとは区別する。
         func matches(_ i: Int) -> Bool {
             guard glyphs.indices.contains(i), let character = glyphs[i].text.first else { return false }
             if CharacterClass.classify(character) == targetClass { return true }

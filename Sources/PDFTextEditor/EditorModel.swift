@@ -9,19 +9,22 @@ struct AppliedEdit {
     var replacement: ReplacementEdit?
     var restoredAnnotations: [PDFAnnotation] = []
     var markupChange: MarkupChange?
+    var imageGlyphEdit: PDFImageGlyphEdit?
 
     init(
         pageIndex: Int,
         annotations: [PDFAnnotation],
         replacement: ReplacementEdit? = nil,
         restoredAnnotations: [PDFAnnotation] = [],
-        markupChange: MarkupChange? = nil
+        markupChange: MarkupChange? = nil,
+        imageGlyphEdit: PDFImageGlyphEdit? = nil
     ) {
         self.pageIndex = pageIndex
         self.annotations = annotations
         self.replacement = replacement
         self.restoredAnnotations = restoredAnnotations
         self.markupChange = markupChange
+        self.imageGlyphEdit = imageGlyphEdit
     }
 }
 
@@ -83,6 +86,7 @@ final class EditorModel: ObservableObject {
     @Published var isShowingCompressionSheet = false
     @Published var isShowingSearchSheet = false
     @Published var isShowingOCRSheet = false
+    @Published var isShowingImageGlyphSheet = false
     @Published private(set) var ocrIsRunning = false
     @Published private(set) var ocrProgress = ""
     @Published private(set) var ocrLowConfidenceLines: [PDFOCRLine] = []
@@ -133,6 +137,18 @@ final class EditorModel: ObservableObject {
         }
         return visible.map(\.1)
     }
+    var activeImageGlyphEdits: [PDFImageGlyphEdit] {
+        let latestIndexByID = Dictionary(
+            edits.enumerated().compactMap { index, applied in
+                applied.imageGlyphEdit.map { ($0.id, index) }
+            },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        return edits.enumerated().compactMap { index, applied in
+            guard let edit = applied.imageGlyphEdit, latestIndexByID[edit.id] == index else { return nil }
+            return edit
+        }
+    }
     var displayedDocument: PDFDocument? { previewDocument ?? document }
     var canPrint: Bool { document != nil && sourceURL != nil && redactionRegions.isEmpty }
     var canExport: Bool { document != nil && redactionRegions.isEmpty }
@@ -147,7 +163,8 @@ final class EditorModel: ObservableObject {
         return activeMarkupEdits.first(where: { $0.id == selectedMarkupID })
     }
     var canEditText: Bool {
-        switch mode {
+        guard activeImageGlyphEdits.isEmpty else { return false }
+        return switch mode {
         case .replacement: hasSelection
         case .insertion: hasInsertionLocation
         case .redaction: false
@@ -264,6 +281,10 @@ final class EditorModel: ObservableObject {
 
     func showPageOrganizerSheet() {
         guard let document, sourceURL != nil else { return }
+        guard activeImageGlyphEdits.isEmpty else {
+            notice("スキャン文字置換を別名保存して開き直してからページを整理してください。")
+            return
+        }
         guard !hasPendingEditorInput else {
             notice("入力中の文字を確定してからページを整理してください。")
             return
@@ -291,6 +312,51 @@ final class EditorModel: ObservableObject {
             return
         }
         isShowingCompressionSheet = true
+    }
+
+    func showImageGlyphSheet() {
+        guard document != nil, sourceURL != nil else { return }
+        guard activeReplacements.isEmpty, activeMarkupEdits.isEmpty else {
+            notice(PDFImageGlyphEditError.incompatibleEdits.localizedDescription)
+            return
+        }
+        guard !hasPendingEditorInput else {
+            notice("入力中の編集を確定してからスキャン文字を置換してください。")
+            return
+        }
+        isShowingImageGlyphSheet = true
+    }
+
+    func applyImageGlyphEdit(_ imageEdit: PDFImageGlyphEdit, verifyVisualOCR: Bool = true) {
+        guard activeReplacements.isEmpty, activeMarkupEdits.isEmpty else {
+            notice(PDFImageGlyphEditError.incompatibleEdits.localizedDescription)
+            return
+        }
+        guard let sourceURL else { return }
+        let prospective = activeImageGlyphEdits.filter { $0.id != imageEdit.id } + [imageEdit]
+        let verificationURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pdf-image-glyph-preview-\(UUID().uuidString).pdf")
+        defer { try? FileManager.default.removeItem(at: verificationURL) }
+        do {
+            try PDFImageGlyphWriter.write(
+                sourceURL: sourceURL, edits: prospective, to: verificationURL,
+                verifyVisualOCR: verifyVisualOCR
+            )
+            let data = try Data(contentsOf: verificationURL)
+            guard let preview = PDFDocument(data: data) else {
+                throw PDFImageGlyphEditError.cannotSave
+            }
+            recordEdit(
+                AppliedEdit(pageIndex: imageEdit.pageIndex, annotations: [], imageGlyphEdit: imageEdit),
+                verifiedPreview: preview
+            )
+        } catch {
+            notice(error.localizedDescription)
+            return
+        }
+        mode = .replacement
+        revision += 1
+        statusMessage = "スキャン画像の文字を置換しました。"
     }
 
     func showSearchSheet() {
@@ -483,6 +549,10 @@ final class EditorModel: ObservableObject {
     }
 
     func setMode(_ newMode: EditorMode) {
+        guard activeImageGlyphEdits.isEmpty else {
+            notice("スキャン文字置換と通常の文字・注釈・墨消し編集は同時に適用できません。先に別名保存してください。")
+            return
+        }
         guard mode != newMode else { return }
         discardInsertionDraft()
         refreshPreviewDocument()
@@ -961,6 +1031,10 @@ final class EditorModel: ObservableObject {
     }
 
     func applyReplacement() {
+        guard activeImageGlyphEdits.isEmpty else {
+            notice(PDFImageGlyphEditError.incompatibleEdits.localizedDescription)
+            return
+        }
         guard let document, let target = selectedTarget,
               let page = document.page(at: target.pageIndex) else { return }
         let normalized = replacementText.trimmingCharacters(in: .newlines)
@@ -1161,6 +1235,10 @@ final class EditorModel: ObservableObject {
     }
 
     func applyInsertion() {
+        guard activeImageGlyphEdits.isEmpty else {
+            notice(PDFImageGlyphEditError.incompatibleEdits.localizedDescription)
+            return
+        }
         guard let draft = insertionDraft,
               let page = document?.page(at: draft.pageIndex) else { return }
         let normalized = replacementText.trimmingCharacters(in: .newlines)
@@ -1321,13 +1399,14 @@ final class EditorModel: ObservableObject {
                 sourceURL: sourceURL,
                 edits: activeReplacements,
                 markups: activeMarkupEdits,
+                imageGlyphEdits: activeImageGlyphEdits,
                 to: outputURL
             )
             statusMessage = "保存しました: \(outputURL.lastPathComponent)"
         } catch PDFExportError.overlappingEditPaths {
             notice("変更した文字が重なっています。位置を離すか、一方の変更を取り消してください。")
         } catch {
-            notice("PDFの保存に失敗しました。")
+            notice(error.localizedDescription)
         }
     }
 
@@ -1371,6 +1450,7 @@ final class EditorModel: ObservableObject {
                     sourceURL: sourceURL,
                     edits: activeReplacements,
                     markups: activeMarkupEdits,
+                    imageGlyphEdits: activeImageGlyphEdits,
                     to: preparedURL
                 )
                 resizeSourceURL = preparedURL
@@ -1390,12 +1470,12 @@ final class EditorModel: ObservableObject {
     }
 
     func cropPreview(pageIndex: Int, margins: PDFCropMargins) -> PDFCropPreview? {
-        guard let document, !hasPendingEditorInput,
-              document.page(at: pageIndex) != nil else { return nil }
+        guard let displayedDocument, !hasPendingEditorInput,
+              displayedDocument.page(at: pageIndex) != nil else { return nil }
         let previewURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("pdf-editor-crop-preview-\(UUID().uuidString).pdf")
         defer { try? FileManager.default.removeItem(at: previewURL) }
-        guard document.write(to: previewURL), let previewDocument = PDFDocument(url: previewURL) else { return nil }
+        guard displayedDocument.write(to: previewURL), let previewDocument = PDFDocument(url: previewURL) else { return nil }
         return try? PDFCropEngine.preview(document: previewDocument, pageIndex: pageIndex, margins: margins)
     }
 
@@ -1437,7 +1517,18 @@ final class EditorModel: ObservableObject {
             .appendingPathComponent("pdf-editor-crop-prepared-\(UUID().uuidString).pdf")
         defer { try? FileManager.default.removeItem(at: preparedURL) }
         do {
-            guard document.write(to: preparedURL) else { throw PDFCropError.unreadableSource }
+            if edits.isEmpty {
+                let data = try Data(contentsOf: sourceURL)
+                try data.write(to: preparedURL, options: .atomic)
+            } else {
+                try PDFExportEngine.export(
+                    sourceURL: sourceURL,
+                    edits: activeReplacements,
+                    markups: activeMarkupEdits,
+                    imageGlyphEdits: activeImageGlyphEdits,
+                    to: preparedURL
+                )
+            }
             try PDFCropEngine.crop(
                 sourceURL: preparedURL,
                 to: outputURL,
@@ -1492,7 +1583,8 @@ final class EditorModel: ObservableObject {
             let prepared = try PDFPrintPreparationEngine.prepare(
                 sourceURL: sourceURL,
                 edits: activeReplacements,
-                markups: activeMarkupEdits
+                markups: activeMarkupEdits,
+                imageGlyphEdits: activeImageGlyphEdits
             )
             defer { prepared.cleanup() }
             guard let operation = prepared.document.printOperation(
@@ -1545,6 +1637,33 @@ final class EditorModel: ObservableObject {
             return
         }
         let replacements = activeReplacements
+        let imageGlyphEdits = activeImageGlyphEdits
+        if !imageGlyphEdits.isEmpty {
+            guard replacements.isEmpty, activeMarkupEdits.isEmpty else {
+                previewDocument = nil
+                previewInsertionDraftAnnotation = nil
+                notice(PDFImageGlyphEditError.incompatibleEdits.localizedDescription)
+                return
+            }
+            do {
+                if let verifiedPreview {
+                    previewDocument = verifiedPreview
+                    previewInsertionDraftAnnotation = nil
+                    return
+                }
+                let data = try PDFImageGlyphWriter.render(sourceURL: sourceURL, edits: imageGlyphEdits)
+                guard let preview = PDFDocument(data: data) else {
+                    throw PDFImageGlyphEditError.cannotSave
+                }
+                previewDocument = preview
+                previewInsertionDraftAnnotation = nil
+            } catch {
+                previewDocument = nil
+                previewInsertionDraftAnnotation = nil
+                notice(error.localizedDescription)
+            }
+            return
+        }
         let internalEdits = replacements.filter { $0.storage.isInternal }
         guard !internalEdits.isEmpty else {
             previewDocument = nil

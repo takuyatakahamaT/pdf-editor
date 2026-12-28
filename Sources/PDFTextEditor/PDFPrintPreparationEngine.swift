@@ -50,6 +50,8 @@ enum PDFPrintPreparationEngine {
         sourceURL: URL,
         edits: [ReplacementEdit],
         markups: [PDFMarkupEdit] = [],
+        imageGlyphEdits: [PDFImageGlyphEdit] = [],
+        verifyImageGlyphVisualOCR: Bool = true,
         temporaryDirectory: URL = FileManager.default.temporaryDirectory
     ) throws -> PreparedPrintDocument {
         guard let sourceDocument = PDFDocument(url: sourceURL) else {
@@ -66,12 +68,20 @@ enum PDFPrintPreparationEngine {
             .appendingPathComponent("pdf-editor-print-\(UUID().uuidString)")
             .appendingPathExtension("pdf")
         do {
-            try PDFExportEngine.exportForPrinting(
-                sourceURL: sourceURL,
-                edits: edits,
-                markups: markups,
-                to: outputURL
-            )
+            if imageGlyphEdits.isEmpty {
+                try PDFExportEngine.exportForPrinting(
+                    sourceURL: sourceURL,
+                    edits: edits,
+                    markups: markups,
+                    to: outputURL
+                )
+            } else {
+                guard edits.isEmpty, markups.isEmpty else { throw PDFImageGlyphEditError.incompatibleEdits }
+                try PDFImageGlyphWriter.write(
+                    sourceURL: sourceURL, edits: imageGlyphEdits, to: outputURL,
+                    verifyVisualOCR: verifyImageGlyphVisualOCR
+                )
+            }
         } catch {
             try? FileManager.default.removeItem(at: outputURL)
             throw PDFPrintPreparationError.exportFailed

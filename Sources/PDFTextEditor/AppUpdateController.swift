@@ -143,6 +143,7 @@ final class AppUpdateController: NSObject, ObservableObject, SPUUpdaterDelegate,
                     sourceURL: sourceURL,
                     edits: model.activeReplacements,
                     markups: model.activeMarkupEdits,
+                    imageGlyphEdits: model.activeImageGlyphEdits,
                     to: outputURL
                 )
                 reopenURL = outputURL

@@ -122,11 +122,32 @@ enum PDFOCRLayerWriter {
                 } else {
                     fontHeight = max(1, rect.height * 0.8)
                 }
+                let fontName = fontNameKey(line.fontPostScriptName)
+                guard let fontResourceName = fontResourceNames[fontName] else { return "" }
+                if let boxes = line.characterBoxes,
+                   boxes.count == line.text.count,
+                   boxes.map(\.text).joined() == line.text {
+                    let glyphRects = resolvedCharacterRects(
+                        boxes: boxes, lineRect: rect, mediaBox: mediaBox
+                    )
+                    let glyphs = zip(boxes, glyphRects).map { box, glyphRect -> String in
+                        let encoded = box.text.unicodeScalars
+                            .map { String(format: "%04X", codes[$0.value]!) }.joined()
+                        // The synthetic CID font declares Ascent 800 and Descent -200.
+                        // With font size 1, a vertical matrix of the character-box height
+                        // and a baseline at minY + 0.2h reconstructs that exact box.
+                        let glyphHeight = max(0.1, glyphRect.height)
+                        return "\(number(max(0.1, glyphRect.width))) 0 0 \(number(glyphHeight)) "
+                            + "\(number(glyphRect.minX)) \(number(glyphRect.minY + glyphHeight * 0.2)) "
+                            + "Tm <\(encoded)> Tj"
+                    }.joined(separator: "\n")
+                    return "BT /\(fontResourceName) 1 Tf 3 Tr\n\(glyphs)\nET"
+                }
+                // Compatibility path for synthetic/text-patch callers which only know
+                // a line rectangle. Image OCR and scan-glyph edits always use boxes above.
                 let characters = Array(line.text.unicodeScalars)
                 let encoded = characters.map { String(format: "%04X", codes[$0.value]!) }.joined()
                 let advance = max(0.1, rect.width / CGFloat(max(1, characters.count)))
-                let fontName = fontNameKey(line.fontPostScriptName)
-                guard let fontResourceName = fontResourceNames[fontName] else { return "" }
                 return "BT /\(fontResourceName) 1 Tf 3 Tr \(number(advance)) 0 0 \(number(fontHeight)) \(number(rect.minX)) \(number(rect.minY + rect.height * 0.12)) Tm <\(encoded)> Tj ET"
             }.joined(separator: "\n")
             objects[streamNumber] = stream("q\n\(commands)\nQ\n")
@@ -157,10 +178,42 @@ enum PDFOCRLayerWriter {
         return try pdf.appending(objects: objects)
     }
 
-    static func removingLayer(from data: Data) throws -> Data {
+    private static func resolvedCharacterRects(
+        boxes: [PDFOCRCharacterBox], lineRect: CGRect, mediaBox: CGRect
+    ) -> [CGRect] {
+        let direct = boxes.map { box -> CGRect? in
+            let value = box.bounds
+            guard value.minX.isFinite, value.minY.isFinite,
+                  value.width.isFinite, value.height.isFinite,
+                  value.width > 0, value.height > 0 else { return nil }
+            return CGRect(
+                x: mediaBox.minX + value.minX * mediaBox.width,
+                y: mediaBox.minY + value.minY * mediaBox.height,
+                width: value.width * mediaBox.width,
+                height: value.height * mediaBox.height
+            )
+        }
+        return direct.indices.map { index in
+            if let rect = direct[index] { return rect }
+            // Vision sometimes represents whitespace with CGRect.zero. Keep it near
+            // the surrounding characters rather than emitting it at the page origin.
+            let previous = direct[..<index].reversed().compactMap { $0 }.first
+            let next = direct[(index + 1)...].compactMap { $0 }.first
+            let x = previous?.maxX ?? lineRect.minX
+            let available = (next?.minX ?? lineRect.maxX) - x
+            return CGRect(
+                x: x, y: lineRect.minY,
+                width: max(0.1, available), height: max(0.1, lineRect.height)
+            )
+        }
+    }
+
+    static func removingLayer(from data: Data, pageIndexes: Set<Int>? = nil) throws -> Data {
         let pdf = try PDFObjectEditor(data: data)
         var objects: [Int: String] = [:]
-        for page in pdf.pageObjects() where page.dictionary.contains(marker) {
+        for (pageIndex, page) in pdf.pageObjects().enumerated()
+            where page.dictionary.contains(marker)
+                && (pageIndexes == nil || pageIndexes!.contains(pageIndex)) {
             guard let contents = pdf.value(named: "PDFTextEditorOCRBaseContents", in: page.dictionary),
                   let resources = pdf.value(named: "PDFTextEditorOCRBaseResources", in: page.dictionary) else {
                 throw PDFOCRError.cannotSave
@@ -183,6 +236,7 @@ enum PDFOCRLayerWriter {
             }
             objects[page.number] = replacement
         }
+        if objects.isEmpty, pageIndexes != nil { return data }
         guard !objects.isEmpty else { throw PDFOCRError.unreadableSource }
         return try pdf.appending(objects: objects)
     }
@@ -334,13 +388,30 @@ struct PDFObjectEditor {
     }
 
     func pageObjects() -> [PageObject] {
-        offsets.keys.sorted().compactMap { number in
+        var visited: Set<Int> = []
+        func collect(_ number: Int) -> [PageObject] {
+            guard visited.insert(number).inserted, let dictionary = dictionary(for: number) else { return [] }
+            if dictionary.range(of: "/Type\\s*/Page(?!s)", options: .regularExpression) != nil {
+                let box = mediaBox(in: dictionary) ?? CGRect(x: 0, y: 0, width: 612, height: 792)
+                return [PageObject(number: number, dictionary: dictionary, mediaBox: box)]
+            }
+            guard let kids = value(named: "Kids", in: dictionary) else { return [] }
+            let source = kids as NSString
+            return Self.matches("(\\d+)\\s+0\\s+R", in: source).reduce(into: [PageObject]()) { result, match in
+                guard let child = Int(source.substring(with: match.range(at: 1))) else { return }
+                result.append(contentsOf: collect(child))
+            }
+        }
+        if let catalog = dictionary(for: root), let pages = reference(named: "Pages", in: catalog) {
+            let ordered = collect(pages)
+            if !ordered.isEmpty { return ordered }
+        }
+        return offsets.keys.sorted().compactMap { number in
             guard let dictionary = dictionary(for: number),
                   dictionary.range(of: "/Type\\s*/Page(?!s)", options: .regularExpression) != nil else { return nil }
             let box = mediaBox(in: dictionary) ?? CGRect(x: 0, y: 0, width: 612, height: 792)
             return PageObject(number: number, dictionary: dictionary, mediaBox: box)
         }
-        // Quartz/PDFKit writes page objects in page order in the normalized file.
     }
 
     private func mediaBox(in dictionary: String, depth: Int = 0) -> CGRect? {

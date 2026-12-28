@@ -75,6 +75,10 @@ struct EditorScreen: View {
             PDFOCRSheet()
                 .environmentObject(model)
         }
+        .sheet(isPresented: $model.isShowingImageGlyphSheet) {
+            PDFImageGlyphEditSheet()
+                .environmentObject(model)
+        }
     }
 
     private var updateNotice: some View {
@@ -260,6 +264,10 @@ struct EditorScreen: View {
                 model.isShowingOCRSheet = true
             } label: {
                 Label("OCR…", systemImage: "text.viewfinder")
+            }
+            .disabled(model.document == nil)
+            Button(action: model.showImageGlyphSheet) {
+                Label("スキャン文字を置換…", systemImage: "text.viewfinder")
             }
             .disabled(model.document == nil)
 

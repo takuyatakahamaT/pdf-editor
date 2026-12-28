@@ -2,6 +2,12 @@ import AppKit
 import PDFKit
 import Vision
 
+struct PDFOCRCharacterBox: Sendable, Equatable {
+    let text: String
+    /// Visionと同じ、ページ画像に対する左下原点の正規化座標。
+    let bounds: CGRect
+}
+
 struct PDFOCRLine: Sendable, Identifiable {
     let id = UUID()
     let pageIndex: Int
@@ -12,6 +18,8 @@ struct PDFOCRLine: Sendable, Identifiable {
     /// the same appearance. Real OCR results leave these unset.
     let fontPostScriptName: String?
     let fontSize: CGFloat?
+    /// Visionが返した文字ごとの位置。nilなら従来caller向けに行幅を等分する。
+    let characterBoxes: [PDFOCRCharacterBox]?
 
     init(
         pageIndex: Int,
@@ -19,7 +27,8 @@ struct PDFOCRLine: Sendable, Identifiable {
         confidence: Float,
         bounds: CGRect,
         fontPostScriptName: String? = nil,
-        fontSize: CGFloat? = nil
+        fontSize: CGFloat? = nil,
+        characterBoxes: [PDFOCRCharacterBox]? = nil
     ) {
         self.pageIndex = pageIndex
         self.text = text
@@ -27,6 +36,7 @@ struct PDFOCRLine: Sendable, Identifiable {
         self.bounds = bounds
         self.fontPostScriptName = fontPostScriptName
         self.fontSize = fontSize
+        self.characterBoxes = characterBoxes
     }
 }
 
@@ -101,10 +111,12 @@ enum PDFOCREngine {
             guard let page = base.page(at: index) else { throw PDFOCRError.unreadableSource }
             if targets.contains(index) {
                 let lines: [PDFOCRLine]
-                if let recognizePage {
-                    lines = try recognizePage(page, index, languages)
+                if let customRecognizePage = recognizePage {
+                    lines = try customRecognizePage(page, index, languages)
                 } else {
-                    lines = try recognize(page: page, pageIndex: index, languages: languages)
+                    lines = try PDFOCREngine.recognizePage(
+                        page: page, pageIndex: index, languages: languages
+                    )
                 }
                 if !lines.isEmpty {
                     linesByPage[index] = lines
@@ -156,7 +168,7 @@ enum PDFOCREngine {
         return leftDevice == rightDevice && leftInode == rightInode
     }
 
-    private static func recognize(page: PDFPage, pageIndex: Int, languages: [String]) throws -> [PDFOCRLine] {
+    static func recognizePage(page: PDFPage, pageIndex: Int, languages: [String]) throws -> [PDFOCRLine] {
         let box = page.bounds(for: .mediaBox)
         // Render up to roughly 288 dpi for small print, with a bounded 4,000 px edge
         // so unusually large pages do not allocate unbounded bitmap memory.
@@ -192,8 +204,25 @@ enum PDFOCREngine {
         return (request.results ?? []).compactMap { observation in
             guard let candidate = observation.topCandidates(1).first,
                   !candidate.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            return PDFOCRLine(pageIndex: pageIndex, text: candidate.string,
-                              confidence: candidate.confidence, bounds: observation.boundingBox)
+            var preciseBoxes: [PDFOCRCharacterBox] = []
+            var cursor = candidate.string.startIndex
+            while cursor < candidate.string.endIndex {
+                let next = candidate.string.index(after: cursor)
+                if let observation = try? candidate.boundingBox(for: cursor..<next) {
+                    preciseBoxes.append(PDFOCRCharacterBox(
+                        text: String(candidate.string[cursor..<next]),
+                        bounds: observation.boundingBox
+                    ))
+                }
+                cursor = next
+            }
+            return PDFOCRLine(
+                pageIndex: pageIndex,
+                text: candidate.string,
+                confidence: candidate.confidence,
+                bounds: observation.boundingBox,
+                characterBoxes: preciseBoxes.count == candidate.string.count ? preciseBoxes : nil
+            )
         }
     }
 }
